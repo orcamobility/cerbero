@@ -7,7 +7,7 @@ class Recipe(recipe.Recipe):
     version = '0.1.0'
     stype = SourceType.GIT
     remotes = {'origin': 'git@github.com:orcamobility/gstmse-rs.git'}
-    commit = '8867c0efff6653f026f64e45aba06c3a977fd058'
+    commit = 'f311cedc5052d41807ae260ccc16c2a1aa9cf00f'
     licenses = [License.MPLv2]
     btype = BuildType.CARGO_C
 
