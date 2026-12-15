@@ -1,0 +1,151 @@
+From d256c63e0089b2c4b0c04089c4485a69c615f919 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Piotr=20Brzezi=C5=84ski?= <piotr@centricular.com>
+Date: Tue, 15 Dec 2026 15:32:43 +0100
+Subject: [PATCH] Handle background NotPermitted errors without losing the
+ device on iOS
+
+On iOS, tvOS and visionOS, a Metal command buffer committed while the
+app is in background fails with MTLCommandBufferErrorNotPermitted. This
+error was handled the same way as Blacklisted and marked the device as
+lost regardless of resumeLostDevice, so even recreating the VkDevice
+later in foreground would fail until the app gets restarted.
+
+On those platforms, we now log NotPermitted as a warning without marking
+the device or physical device lost (overriding resumeLostDevice = false
+for this code).
+
+Keeping the device alive is not enough on its own, though: Metal skips
+encoded MTLEvent signals on failed command buffers, so later foreground
+waits would stall for 10s until hitting Timeout and then Blacklisted. To
+avoid that, we use MTLSharedEvent instead of MTLEvent for binary
+semaphores on those platforms so the CPU can advance them from a
+completed handler when a command buffer fails. A mutex keeps concurrent
+completion handlers from stepping on each other.
+---
+ MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm | 11 ++++++-
+ MoltenVK/MoltenVK/GPUObjects/MVKSync.mm  | 42 +++++++++++++++++++++++-
+ 2 files changed, 51 insertions(+), 2 deletions(-)
+
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+index dec4b452..da81b9d0 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKQueue.mm
+@@ -229,7 +229,9 @@
+ 	bool markPhysicalDeviceLoss = false;
+ 	switch (mtlCmdBuff.error.code) {
+ 		case MTLCommandBufferErrorBlacklisted:
+-		case MTLCommandBufferErrorNotPermitted:	// May also be used for command buffers executed in the background without the right entitlement.
++#if !(MVK_IOS || MVK_TVOS || MVK_VISIONOS)
++		case MTLCommandBufferErrorNotPermitted:
++#endif
+ #if MVK_MACOS && !MVK_MACCAT
+ 		case MTLCommandBufferErrorDeviceRemoved:
+ #endif
+@@ -237,6 +239,13 @@
+ 			markDeviceLoss = true;
+ 			markPhysicalDeviceLoss = true;
+ 			break;
++#if MVK_IOS || MVK_TVOS || MVK_VISIONOS
++		case MTLCommandBufferErrorNotPermitted:
++			// Background command buffers fail with NotPermitted while the GPU itself remains usable.
++			vkErr = VK_ERROR_DEVICE_LOST;
++			markDeviceLoss = false;
++			break;
++#endif
+ 		case MTLCommandBufferErrorTimeout:
+ 			vkErr = VK_TIMEOUT;
+ 			break;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm b/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm
+index b15e6b8a..452952cd 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKSync.mm
+@@ -115,12 +115,35 @@
+ #pragma mark -
+ #pragma mark MVKSemaphoreMTLEvent
+ 
++#if MVK_IOS || MVK_TVOS || MVK_VISIONOS
++// Advance shared events when a command buffer fails so later waits do not time out.
++static void mvkEncodeSignalSharedEvent(id<MTLCommandBuffer> mtlCmdBuff, id<MTLSharedEvent> mtlEvent, uint64_t val) {
++	if ( !mtlCmdBuff ) { return; }
++	[mtlCmdBuff encodeSignalEvent: mtlEvent value: val];
++	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mcb) {
++		if (mcb.status == MTLCommandBufferStatusError) {
++			static mutex* sLock = new mutex();
++			lock_guard<mutex> lock(*sLock);
++			if (mtlEvent.signaledValue < val) {
++				mtlEvent.signaledValue = val;
++			}
++		}
++	}];
++}
++#endif
++
+ void MVKSemaphoreMTLEvent::encodeWait(id<MTLCommandBuffer> mtlCmdBuff, uint64_t) {
+ 	if (mtlCmdBuff) { [mtlCmdBuff encodeWaitForEvent: _mtlEvent value: _mtlEventValue++]; }
+ }
+ 
+ void MVKSemaphoreMTLEvent::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t) {
+-	if (mtlCmdBuff) { [mtlCmdBuff encodeSignalEvent: _mtlEvent value: _mtlEventValue]; }
++	if (mtlCmdBuff) {
++#if MVK_IOS || MVK_TVOS || MVK_VISIONOS
++		mvkEncodeSignalSharedEvent(mtlCmdBuff, (id<MTLSharedEvent>)_mtlEvent, _mtlEventValue);
++#else
++		[mtlCmdBuff encodeSignalEvent: _mtlEvent value: _mtlEventValue];
++#endif
++	}
+ }
+ 
+ uint64_t MVKSemaphoreMTLEvent::deferSignal() {
+@@ -128,7 +151,11 @@
+ }
+ 
+ void MVKSemaphoreMTLEvent::encodeDeferredSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t deferToken) {
++#if MVK_IOS || MVK_TVOS || MVK_VISIONOS
++	mvkEncodeSignalSharedEvent(mtlCmdBuff, (id<MTLSharedEvent>)_mtlEvent, deferToken);
++#else
+ 	[mtlCmdBuff encodeSignalEvent: _mtlEvent value: deferToken];
++#endif
+ }
+ 
+ MVKSemaphoreMTLEvent::MVKSemaphoreMTLEvent(MVKDevice* device,
+@@ -144,8 +171,13 @@
+ 		_mtlEvent = [getMTLDevice() newSharedEvent];	//retained
+ 		_mtlEventValue = ((id<MTLSharedEvent>)_mtlEvent).signaledValue + 1;
+ 	} else {
++#if MVK_IOS || MVK_TVOS || MVK_VISIONOS
++		_mtlEvent = [getMTLDevice() newSharedEvent];	//retained
++		_mtlEventValue = ((id<MTLSharedEvent>)_mtlEvent).signaledValue + 1;
++#else
+ 		_mtlEvent = [getMTLDevice() newEvent];			//retained
+ 		_mtlEventValue = 1;
++#endif
+ 	}
+ }
+ 
+@@ -200,7 +232,11 @@
+ 
+ // Nil mtlCmdBuff will do nothing.
+ void MVKTimelineSemaphoreMTLEvent::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, uint64_t value) {
++#if MVK_IOS || MVK_TVOS || MVK_VISIONOS
++	mvkEncodeSignalSharedEvent(mtlCmdBuff, _mtlEvent, value);
++#else
+ 	[mtlCmdBuff encodeSignalEvent: _mtlEvent value: value];
++#endif
+ }
+ 
+ void MVKTimelineSemaphoreMTLEvent::signal(const VkSemaphoreSignalInfo* pSignalInfo) {
+@@ -329,7 +365,11 @@
+ 
+ void MVKEventNative::encodeSignal(id<MTLCommandBuffer> mtlCmdBuff, bool status) {
+ 	if (isSet() != status) {
++#if MVK_IOS || MVK_TVOS || MVK_VISIONOS
++		mvkEncodeSignalSharedEvent(mtlCmdBuff, _mtlEvent, _mtlEvent.signaledValue + 1);
++#else
+ 		[mtlCmdBuff encodeSignalEvent: _mtlEvent value: _mtlEvent.signaledValue + 1];
++#endif
+ 	}
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -6,8 +6,21 @@ class Recipe(recipe.Recipe):
     name = 'moltenvk'
     version = '1.3.283.0'
     licenses = [License.Apachev2]
-    stype = SourceType.CUSTOM
+    stype = SourceType.GIT
     btype = BuildType.CUSTOM
+    remotes = {'origin': 'https://github.com/KhronosGroup/MoltenVK.git'}
+    commit = '5189f8de86ec365860f63bf1da736815cfaea5cd'
+    patches = [
+        'moltenvk/0001-Handle-background-NotPermitted-errors-without-losing.patch',
+    ]
+
+    _TARGETS = {
+        Subsystem.MACOS: 'macos',
+        Subsystem.IOS: 'ios',
+        Subsystem.IOS_SIMULATOR: 'iossim',
+        Subsystem.TVOS: 'tvos',
+        Subsystem.TVOS_SIMULATOR: 'tvossim',
+    }
 
     platform_files_bins = {
         Platform.DARWIN: [
@@ -85,8 +98,45 @@ class Recipe(recipe.Recipe):
         # For non-universal builds on iOS, no extra steps are necessary.
         if self._passthrough_libs():
             self.skip_steps += [BuildSteps.MERGE]
+            if self.config.target_arch != Architecture.ARM64:
+                self.skip_steps += [BuildSteps.COMPILE]
         # It doesn't ship symbols
         self.skip_steps += [BuildSteps.DSYMUTIL]
+
+        self._mvk_target = self._TARGETS.get(self.config.target_subsystem)
+        if not self._mvk_target:
+            raise InvalidRecipeError(self, f'Unsupported subsystem {self.config.target_subsystem}')
+
+    async def fetch_impl(self, checkout):
+        await super().fetch_impl(checkout)
+        if self.offline:
+            return
+        cache = Path(self.config.local_sources, f'{self.name}-external')
+        cache.mkdir(parents=True, exist_ok=True)
+        tarball = cache / 'fetch-scripts.tar'
+        await shell.async_call(['git', 'archive', '--format=tar', '-o', str(tarball), self.commit,
+                                'fetchDependencies', 'ExternalRevisions', 'Templates/spirv-tools'],
+                               self.repo_dir, logfile=self.logfile)
+        await shell.async_call(['tar', '-xf', str(tarball)], str(cache), logfile=self.logfile)
+        tarball.unlink()
+        await shell.async_call(['./fetchDependencies', '--none'], str(cache),
+                               logfile=self.logfile, env=self.config._pre_environ)
+
+    async def extract_impl(self, *args, **kwargs):
+        await super().extract_impl(*args, **kwargs)
+        cached = Path(self.config.local_sources, f'{self.name}-external', 'External')
+        if not cached.is_dir():
+            raise FatalError(f'{cached} is missing, run `fetch {self.name}` without --offline')
+        external = Path(self.build_dir, 'External')
+        if external.exists():
+            shutil.rmtree(external)
+        await shell.async_call(['cp', '-Rc', str(cached), str(external)], logfile=self.logfile)
+
+    async def compile(self):
+        await shell.async_call(['./fetchDependencies', f'--{self._mvk_target}'], self.build_dir,
+                               logfile=self.logfile, env=self.config._pre_environ)
+        await shell.async_call(['make', self._mvk_target], self.build_dir,
+                               logfile=self.logfile, env=self.config._pre_environ)
 
     async def install(self):
         srcdir = Path(self.config.moltenvk_prefix)
@@ -143,23 +193,12 @@ class Recipe(recipe.Recipe):
         for d in incs:
             to_copy += [(srcdir / 'macOS/include' / d, prefix / 'include')]
 
-        src_libdir = srcdir / 'macOS/lib'
         subsystem = self.config.target_subsystem
+        xcfwk = Path(self.build_dir, 'Package/Release/MoltenVK/static/MoltenVK.xcframework')
+        to_copy += [(next(xcfwk.glob('*/libMoltenVK.a')), libdir)]
         if subsystem == Subsystem.MACOS:
-            for f in ('libMoltenVK.dylib', 'MoltenVK.xcframework/macos-arm64_x86_64/libMoltenVK.a'):
-                to_copy += [(src_libdir / f, libdir)]
-        else:
-            if subsystem == Subsystem.IOS_SIMULATOR:
-                d = 'ios-arm64_x86_64-simulator'
-            elif subsystem == Subsystem.IOS:
-                d = 'ios-arm64'
-            elif subsystem == Subsystem.TVOS_SIMULATOR:
-                d = 'tvos-arm64_x86_64-simulator'
-            elif subsystem == Subsystem.TVOS:
-                d = 'tvos-arm64_arm64e'
-            else:
-                raise BuildStepError(f'Unsupported subsystem {subsystem}')
-            to_copy += [(src_libdir / 'MoltenVK.xcframework' / d / 'libMoltenVK.a', libdir)]
+            dylib = Path(self.build_dir, 'Package/Release/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib')
+            to_copy += [(dylib, libdir)]
 
         for (src, dest_dir) in to_copy:
             dest_dir.mkdir(parents=True, exist_ok=True)
@@ -184,12 +223,15 @@ class Recipe(recipe.Recipe):
             # (universal), so it needs thinning
             files_thinning += [libdir / 'libMoltenVK.a']
         elif subsystem == Subsystem.TVOS:
-            # MoltenVK ships a fat arm64_arm64e lib, and we only want arm64
+            # The tvOS lib can be fat arm64_arm64e, and we only want arm64
             # since we do not support arm64e at present
             files_thinning += [libdir / 'libMoltenVK.a']
 
         for f in files_thinning:
             f = str(f)
+            archs = await shell.async_call_output(['lipo', '-archs', f], logfile=self.logfile)
+            if archs.split() == [self.config.target_arch]:
+                continue
             # Because we are editing the binary, we need to remove the signature.
             # The process would crash otherwise as not loadable
             await shell.async_call(['codesign', '--remove-signature', f], logfile=self.logfile)
